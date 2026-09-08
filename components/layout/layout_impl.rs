@@ -1078,6 +1078,10 @@ impl LayoutThread {
             action_requests,
             accessibility_context,
         );
+        println!("After accessibility tree update:");
+        if let Some(element) = root_element.as_element() {
+            element.print_subtree()
+        }
         if let Some(tree_update) = tree_update {
             // FIXME: Handle send error. Could have a method on accessibility tree to
             // finalise after sending, removing accessibility damage? On fail, retain damage
@@ -1401,6 +1405,9 @@ impl LayoutThread {
             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
         }
 
+        println!("Before compute_damage_and_build_box_tree():");
+        root_element.print_subtree();
+
         let root_node = root_element.as_node();
         let damage_from_environment = if device_has_changed {
             LayoutDamage::Relayout
@@ -1429,6 +1436,9 @@ impl LayoutThread {
                 compute_damage_and_build_box_tree()
             }
         };
+
+        println!("After compute_damage_and_build_box_tree():");
+        root_element.print_subtree();
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
