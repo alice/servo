@@ -28,7 +28,7 @@ static CONTAINERTIMING_ATTRIBUTE: LazyLock<LocalName> =
 static CONTAINERTIMINGIGNORE_ATTRIBUTE: LazyLock<LocalName> =
     LazyLock::new(|| LocalName::from("containertimingignore"));
 
-#[derive(Clone, Debug, Default, FromPrimitive, MallocSizeOf, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, FromPrimitive, MallocSizeOf, PartialEq)]
 #[repr(u8)]
 pub(crate) enum FragmentStatus {
     /// This is a brand new fragment.

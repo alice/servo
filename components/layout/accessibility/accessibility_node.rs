@@ -30,6 +30,8 @@ use super::accessibility_tree::{AccessibilityTree, AccessibilityUpdate, TreeChan
 use crate::ArcRefCell;
 use crate::accessibility::AccessibilityContext;
 use crate::cell::WeakRefCell;
+use crate::dom::NodeExt;
+use crate::fragment_tree::FragmentStatus;
 use crate::query::{BoxAreaInclusion, process_box_area_request};
 
 /// Convert a rectangle as layout reports it into the one [`accesskit`] wants.
@@ -218,6 +220,21 @@ impl AccessibilityNode {
         if dom_damage == AccessibilityDamage::Layout && dom_node.is_text_node() {
             return local_damage;
         }
+
+        dbg!(dom_node);
+        let status = dom_node.with_fragments(|fragments| {
+            let mut status = FragmentStatus::Clean;
+            fragments.iter().for_each(|fragment| {
+                let Some(fragment_status) = fragment.base().map(|base| base.status()) else {
+                    return;
+                };
+                if (fragment_status as u8) < (status as u8) {
+                    status = fragment_status;
+                }
+            });
+            status
+        });
+        dbg!(status);
 
         update.counters.nodes_updated_from_dom += 1;
 

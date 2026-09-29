@@ -227,7 +227,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
-    damage_set.apply_damage(layout_context, layout_roots)
+    let damage = damage_set.apply_damage(layout_context, layout_roots);
+    let mut element_data = element.element_data_mut();
+    element_data.damage = RestyleDamage::from(damage);
+    damage
 }
 
 enum BoxDamageAction<'a> {

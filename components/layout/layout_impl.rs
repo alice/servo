@@ -1078,10 +1078,6 @@ impl LayoutThread {
             action_requests,
             accessibility_context,
         );
-        println!("After accessibility tree update:");
-        if let Some(element) = root_element.as_element() {
-            element.print_subtree()
-        }
         if let Some(tree_update) = tree_update {
             // FIXME: Handle send error. Could have a method on accessibility tree to
             // finalise after sending, removing accessibility damage? On fail, retain damage
@@ -1437,9 +1433,6 @@ impl LayoutThread {
             }
         };
 
-        println!("After compute_damage_and_build_box_tree():");
-        root_element.print_subtree();
-
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
         }
@@ -1486,6 +1479,11 @@ impl LayoutThread {
                 .iter()
                 .all(|layout_root| layout_root.try_layout(&layout_context))
             {
+                self.fragment_tree
+                    .borrow()
+                    .as_ref()
+                    .expect("should have a fragment tree")
+                    .print();
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
@@ -1517,6 +1515,8 @@ impl LayoutThread {
         } else {
             run_layout()
         });
+
+        fragment_tree.print();
 
         *self.fragment_tree.borrow_mut() = Some(fragment_tree);
 
