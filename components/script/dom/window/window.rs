@@ -16,7 +16,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use accesskit::Action;
+use accesskit::{Action, ActionData, ScrollHint};
 use app_units::Au;
 use base64::Engine;
 use content_security_policy::Violation;
@@ -102,6 +102,7 @@ use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::dom::OpaqueNode;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
+use style::logical_geometry::WritingMode;
 use style::properties::PropertyId;
 use style::properties::style_structs::Font;
 use style::selector_parser::{PseudoElement, SelectorParser};
@@ -4155,11 +4156,50 @@ impl Window {
                     let Some(element) = target.downcast::<Element>() else {
                         continue;
                     };
+                    // TODO: Should really get the style of the nearest scrolling container.
+                    let (top, left, bottom, right) =
+                        if let Some(style) = element.style_without_reflow() {
+                            let writing_mode = style.writing_mode;
+                            if writing_mode.is_vertical() {}
+
+                            todo!()
+                        } else {
+                            (
+                                ScrollLogicalPosition::Start,
+                                ScrollLogicalPosition::Start,
+                                ScrollLogicalPosition::End,
+                                ScrollLogicalPosition::End,
+                            )
+                        };
+
+                    let (block_position, inline_position) = match action_request.data {
+                        Some(ActionData::ScrollHint(scroll_hint)) => match scroll_hint {
+                            ScrollHint::TopLeft => {
+                                (ScrollLogicalPosition::Start, ScrollLogicalPosition::Start)
+                            },
+                            ScrollHint::BottomRight => {
+                                (ScrollLogicalPosition::End, ScrollLogicalPosition::End)
+                            },
+                            ScrollHint::TopEdge => {
+                                (ScrollLogicalPosition::Start, ScrollLogicalPosition::Nearest)
+                            },
+                            ScrollHint::BottomEdge => {
+                                (ScrollLogicalPosition::End, ScrollLogicalPosition::Nearest)
+                            },
+                            ScrollHint::LeftEdge => {
+                                (ScrollLogicalPosition::Nearest, ScrollLogicalPosition::Start)
+                            },
+                            ScrollHint::RightEdge => {
+                                (ScrollLogicalPosition::Nearest, ScrollLogicalPosition::End)
+                            },
+                        },
+                        _ => (ScrollLogicalPosition::Start, ScrollLogicalPosition::Nearest),
+                    };
                     element.scroll_into_view_with_options(
                         cx,
                         ScrollBehavior::Auto,
-                        ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Start),
-                        ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest),
+                        ScrollAxisState::new_always_scroll_position(block_position),
+                        ScrollAxisState::new_always_scroll_position(inline_position),
                         None,
                         None,
                     );
