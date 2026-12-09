@@ -4,12 +4,14 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
+use std::iter;
 use std::sync::LazyLock;
 
-use accesskit::{Action, Affine, NodeId, Role};
+use accesskit::{Action, Affine, NodeId, Role, TextPosition, TextSelection};
 use app_units::Au;
 use bitflags::bitflags;
 use euclid::Rect;
+use layout_api::LayoutElementType::{HTMLInputElement, HTMLTextAreaElement};
 use layout_api::{
     ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage, BoxAreaType, LayoutElement, LayoutNode,
     LayoutNodeType, SUPPORTED_ARIA_ROLES,
@@ -225,7 +227,7 @@ impl AccessibilityNode {
         update.counters.nodes_updated_from_dom += 1;
 
         if dom_damage.intersects(AccessibilityDamage::Node) {
-            local_damage.insert(self.update_properties_from_dom_node(dom_node));
+            local_damage.insert(self.update_properties_from_dom_node(dom_node, tree));
         }
 
         if dom_damage.intersects(AccessibilityDamage::Children | AccessibilityDamage::Layout) {
@@ -247,6 +249,14 @@ impl AccessibilityNode {
         tree: &mut AccessibilityTree,
         update: &mut AccessibilityUpdate<'update>,
     ) -> LocalAccessibilityDamage {
+        if let Some(LayoutNodeType::Element(element_type)) = dom_node.type_id() &&
+            matches!(element_type, HTMLInputElement | HTMLTextAreaElement)
+        {
+            // TODO(#50642) Add children for text fields once we support text editing and setting
+            // selection within text fields.
+            return LocalAccessibilityDamage::empty();
+        };
+
         let mut remaining_dom_children = dom_node.flat_tree_children().peekable();
         let mut old_child_ids = self.child_ids().iter().peekable();
 
@@ -319,14 +329,43 @@ impl AccessibilityNode {
     fn update_properties_from_dom_node(
         &mut self,
         dom_node: &ServoLayoutNode,
+        tree: &mut AccessibilityTree,
     ) -> LocalAccessibilityDamage {
-        if let Some(dom_element) = dom_node.as_element() {
-            self.set_properties_from_dom_element(&dom_element)
-        } else if dom_node.type_id() == Some(LayoutNodeType::Text) {
-            self.set_role(None, Role::TextRun)
-        } else {
-            self.set_role(None, Role::GenericContainer)
+        match dom_node.type_id() {
+            Some(LayoutNodeType::Element(_)) => {
+                let dom_element = dom_node.as_element().expect("Guaranteed by node type");
+                self.set_properties_from_dom_element(&dom_element)
+            },
+            Some(LayoutNodeType::Text) => self.set_properties_from_text_node(dom_node, tree),
+            None => self.set_role(None, Role::GenericContainer),
         }
+    }
+
+    fn set_properties_from_text_node(
+        &mut self,
+        dom_node: &ServoLayoutNode,
+        tree: &mut AccessibilityTree,
+    ) -> LocalAccessibilityDamage {
+        let mut local_damage = LocalAccessibilityDamage::empty();
+
+        local_damage.insert(self.set_role(None, Role::TextRun));
+
+        if let Some(selection) = dom_node.text_node_selection() {
+            if let Some(start) = selection.start() {
+                tree.set_selection_anchor(TextPosition {
+                    node: self.id(),
+                    character_index: start.into(),
+                });
+            }
+            if let Some(end) = selection.end() {
+                tree.set_selection_focus(TextPosition {
+                    node: self.id(),
+                    character_index: end.into(),
+                });
+            }
+        }
+
+        local_damage
     }
 
     fn set_properties_from_dom_element(
@@ -658,6 +697,18 @@ impl AccessibilityNode {
         self.accesskit_node.children()
     }
 
+    pub(super) fn lowest_common_ancestor(
+        &self,
+        other: ArcRefCell<AccessibilityNode>,
+    ) -> Option<ArcRefCell<AccessibilityNode>> {
+        let ancestor_ids: FxHashSet<NodeId> =
+            self.ancestors().map(|node| node.borrow().id()).collect();
+
+        iter::once(other.clone())
+            .chain(other.borrow().ancestors())
+            .find(|node| ancestor_ids.contains(&node.borrow().id()))
+    }
+
     pub(super) fn set_scroll_offset(
         &mut self,
         offset: LayoutVector2D,
@@ -902,6 +953,24 @@ impl AccessibilityNode {
             return;
         }
         self.accesskit_node.remove_action(action);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    pub(super) fn set_text_selection(&mut self, text_selection: TextSelection) {
+        if let Some(existing_text_selection) = self.accesskit_node.text_selection() &&
+            existing_text_selection == &text_selection
+        {
+            return;
+        }
+        self.accesskit_node.set_text_selection(text_selection);
+        self.dirty_state |= DirtyState::Updated;
+    }
+
+    pub(super) fn clear_text_selection(&mut self) {
+        if self.accesskit_node.text_selection().is_none() {
+            return;
+        }
+        self.accesskit_node.clear_text_selection();
         self.dirty_state |= DirtyState::Updated;
     }
 

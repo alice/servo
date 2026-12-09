@@ -16,6 +16,7 @@ use style::values::AtomIdent;
 
 use crate::dom::bindings::root::LayoutDom;
 use crate::dom::document::Document;
+use crate::dom::selection_range::SelectionRange;
 use crate::event_loop::script_thread::SharedRwLocks;
 use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode, ServoLayoutElement};
 

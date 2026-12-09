@@ -8,7 +8,7 @@ use std::iter::repeat;
 use std::sync::atomic;
 use std::sync::atomic::AtomicU64;
 
-use accesskit::{ActionRequest, NodeId, Role};
+use accesskit::{ActionRequest, NodeId, Role, TextPosition, TextSelection};
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, LayoutNode, node_id_from_scroll_id,
 };
@@ -46,6 +46,8 @@ pub struct AccessibilityTree {
     nodes: FxHashMap<NodeId, ArcRefCell<AccessibilityNode>>,
     /// The node which has focus.
     focused_node_id: Option<NodeId>,
+    /// Necessary data to track and update the tree's text selection, if any.
+    selection_data: TextSelectionData,
     /// A map to allow retrieving the [`AccessibilityNode`] which corresponds to a particular DOM
     /// node, if any.
     ///
@@ -142,6 +144,7 @@ impl AccessibilityTree {
         Self {
             nodes: FxHashMap::default(),
             focused_node_id: None,
+            selection_data: TextSelectionData::default(),
             opaque_node_to_id: FxHashMap::default(),
             id_to_opaque_node: FxHashMap::default(),
             tree_id,
@@ -170,6 +173,8 @@ impl AccessibilityTree {
 
         self.update_focused_node(context.focused_element, &mut update);
 
+        self.update_selection(&mut update);
+
         self.handle_pending_scroll_updates(&mut update);
 
         update.finalize(
@@ -197,6 +202,36 @@ impl AccessibilityTree {
     ) {
         self.pending_scroll_updates
             .insert(external_scroll_id, offset);
+    }
+
+    pub(super) fn set_selection_anchor(&mut self, anchor: TextPosition) {
+        let data = &mut self.selection_data;
+        if let Some(selection) = data.text_selection.as_mut() &&
+            selection.anchor != anchor
+        {
+            selection.anchor = anchor;
+        } else {
+            data.text_selection = Some(TextSelection {
+                anchor,
+                focus: anchor,
+            });
+        }
+        data.dirty = true;
+    }
+
+    pub(super) fn set_selection_focus(&mut self, focus: TextPosition) {
+        let data = &mut self.selection_data;
+        if let Some(selection) = data.text_selection.as_mut() &&
+            selection.focus != focus
+        {
+            selection.focus = focus;
+        } else {
+            data.text_selection = Some(TextSelection {
+                anchor: focus,
+                focus,
+            });
+        }
+        data.dirty = true;
     }
 
     /// Get the node corresponding to the root DOM node, and set it as this tree's root. If the root
@@ -404,6 +439,51 @@ impl AccessibilityTree {
 
     pub(super) fn focused_node_id(&self) -> Option<NodeId> {
         self.focused_node_id
+    }
+
+    fn update_selection(&mut self, update: &mut AccessibilityUpdate) {
+        if !self.selection_data.dirty {
+            return;
+        }
+
+        if let Some(&selection) = self.selection_data.text_selection.as_ref() &&
+            let Some(anchor) = self.node_for_id(selection.anchor.node) &&
+            let Some(focus) = self.node_for_id(selection.focus.node) &&
+            let Some(common_ancestor) = anchor.borrow().lowest_common_ancestor(focus)
+        {
+            // If there was an existing node which is not the new node, clear its selection.
+            if let Some(old_node) = self.selection_data.node.as_mut() &&
+                old_node.borrow().id() != common_ancestor.borrow().id()
+            {
+                let mut old_node = old_node.borrow_mut();
+                old_node.clear_text_selection();
+                if old_node.dirty_state().updated() {
+                    update.add(&mut old_node);
+                }
+            }
+
+            // Set the common ancestor as the (potentially new) host of the selection property, and
+            // update its text selection.
+            self.selection_data.node = Some(common_ancestor.clone());
+            let mut node = common_ancestor.borrow_mut();
+            node.set_text_selection(selection);
+            if node.dirty_state().updated() {
+                update.add(&mut node);
+            }
+        } else {
+            // If we couldn't find a node to set the selection property on, clear everything.
+            self.selection_data.text_selection = None;
+
+            if let Some(node) = std::mem::take(&mut self.selection_data.node).as_mut() {
+                let mut node = node.borrow_mut();
+                node.clear_text_selection();
+                if node.dirty_state().updated() {
+                    update.add(&mut node);
+                }
+            }
+        };
+
+        self.selection_data.dirty = false;
     }
 
     pub(super) fn get_or_create_node(
@@ -796,6 +876,20 @@ impl<'update> AccessibilityUpdate<'update> {
             parent = unsafe { node.dangerous_flat_tree_parent() };
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct TextSelectionData {
+    /// The ancestor node which currently has a [`TextSelection`] value set on it.
+    node: Option<ArcRefCell<AccessibilityNode>>,
+    /// The [`TextSelection`] value which should be set.
+    text_selection: Option<TextSelection>,
+    /// If true, at the end of the [`accesskit::Node::text_selection()`] should be cleared from
+    /// [`Self::node`] (if any) and, if [`Self::text_selection`] is not `None`, a new value for
+    /// [`Self::node`] should be determined using the common ancestor of the
+    /// [`TextSelection::anchor`] and [`TextSelection::focus`] of [`Self::text_selection`], and
+    /// its [`accesskit::Node::text_selection()`] should be set.
+    dirty: bool,
 }
 
 #[cfg(test)]
