@@ -182,6 +182,7 @@ impl WebViewDelegate for WebViewDelegateImpl {
         _webview: WebView,
         tree_update: accesskit::TreeUpdate,
     ) {
+        dbg!(&tree_update);
         self.last_accesskit_tree_updates
             .borrow_mut()
             .push(tree_update);

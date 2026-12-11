@@ -2072,6 +2072,69 @@ fn test_aria_label_dynamic() {
     assert_eq!(heading_2.label(), Some("Heading 2".to_owned()));
 }
 
+#[test]
+fn test_selection_from_dom() {
+    let url = "data:text/html,<!DOCTYPE html>\
+               <p id=p1>\
+                 The common kingfisher (Alcedo atthis), also known as the Eurasian \
+                 kingfisher and river <a id=a1 href='Kingfisher'>kingfisher</a>, is a small \
+                 kingfisher with seven subspecies recognized within its wide distribution across \
+                 Eurasia and North Africa.\
+               </p>\
+               <p id=p2>\
+                 This sparrow-sized bird has the typical short-tailed, large-headed kingfisher \
+                 profile; it has blue upperparts, orange underparts and a long bill.\
+               </p>";
+    dbg!(&url);
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getSelection().setBaseAndExtent(p1, 0, p2, 0);",
+    );
+
+    let update = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+    let root_node = tree.state().root();
+    let document_tree_root =
+        find_first_matching_node(root_node, |node| node.data().html_tag() == Some("html"))
+            .expect("should have an html element");
+
+    let selection = document_tree_root
+        .text_selection()
+        .expect("Should have a text selection on the document root");
+    assert_eq!(
+        selection.text(),
+        "The common kingfisher (Alcedo atthis), also known as the Eurasian kingfisher and river \
+         kingfisher, is a small kingfisher with seven subspecies recognized within its wide \
+         distribution across Eurasia and North Africa."
+    );
+
+    let _ = evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getSelection().collapseToEnd()",
+    );
+
+    let update = expect_single_update(&servo_test, delegate.clone());
+    tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+    let root_node = tree.state().root();
+    let document_tree_root =
+        find_first_matching_node(root_node, |node| node.data().html_tag() == Some("html"))
+            .expect("should have an html element");
+
+    let selection = document_tree_root
+        .text_selection()
+        .expect("Should have a text selection on the document root");
+    assert_eq!(selection.text(), "");
+    let p2 = find_first_matching_node(document_tree_root, |node| node.html_id() == Some("p2"))
+        .expect("Should be a node with ID p2");
+    let p2_text = p2.deepest_first_child().expect("p2 has a text child");
+    assert_eq!(selection.start().inner_node().id(), p2_text.id());
+    assert_eq!(selection.start(), selection.end());
+}
+
 // ************************************************************************************************
 // If you're adding a new test here, consider adding a matching test in
 // tests/wpt/mozilla/tests/accessibility-tree/

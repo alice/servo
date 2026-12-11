@@ -4,6 +4,7 @@
 
 #![deny(missing_docs)]
 
+use atomic_refcell::AtomicRef;
 use encoding_rs::Encoding;
 use layout_api::DangerousStyleElement;
 use selectors::matching::QuirksMode;
@@ -14,11 +15,13 @@ use style::shared_lock::{
 use style::stylist::Stylist;
 use style::values::AtomIdent;
 
-use crate::dom::bindings::root::LayoutDom;
+use crate::dom::bindings::root::{LayoutDom, ToLayout};
 use crate::dom::document::Document;
-use crate::dom::selection_range::SelectionRange;
+use crate::dom::selection_range::{SelectionBoundary, SelectionRange};
 use crate::event_loop::script_thread::SharedRwLocks;
-use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode, ServoLayoutElement};
+use crate::layout_dom::{
+    ServoDangerousStyleElement, ServoDangerousStyleNode, ServoLayoutElement, ServoLayoutNode,
+};
 
 /// A wrapper around documents that ensures layout can only ever access safe properties.
 ///
@@ -104,5 +107,52 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
     ) {
         self.document
             .flush_shadow_root_stylesheets_if_necessary(stylist, guard);
+    }
+
+    /// TODO
+    pub fn selection(&self) -> Option<ServoLayoutSelectionRange<'dom>> {
+        Some(
+            self.document
+                .visible_selection_for_layout()?
+                .range_for_layout()?
+                .into(),
+        )
+    }
+}
+
+/// TODO
+pub struct ServoLayoutSelectionBoundary<'dom> {
+    /// TODO
+    pub container: ServoLayoutNode<'dom>,
+    /// TODO
+    pub offset: usize,
+}
+
+impl<'dom> From<&SelectionBoundary> for ServoLayoutSelectionBoundary<'dom> {
+    #[expect(unsafe_code)]
+    fn from(value: &SelectionBoundary) -> Self {
+        let container = unsafe { value.container.to_layout().into() };
+        let offset = value
+            .offset
+            .try_into()
+            .expect("offset shouldn't overflow usize");
+        Self { container, offset }
+    }
+}
+
+/// TODO
+pub struct ServoLayoutSelectionRange<'dom> {
+    /// TODO
+    pub start: ServoLayoutSelectionBoundary<'dom>,
+    /// TODO
+    pub end: ServoLayoutSelectionBoundary<'dom>,
+}
+
+impl<'dom> From<AtomicRef<'dom, SelectionRange>> for ServoLayoutSelectionRange<'dom> {
+    fn from(value: AtomicRef<'dom, SelectionRange>) -> Self {
+        // TODO: also get selection direction to allow correctly settings anchor/focus
+        let start = ServoLayoutSelectionBoundary::from(&value.start);
+        let end = ServoLayoutSelectionBoundary::from(&value.end);
+        Self { start, end }
     }
 }

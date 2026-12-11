@@ -18,6 +18,10 @@ bitflags! {
         const Children = 1 << 1;
         /// This node and its descendants have bounds damage from layout.
         const Layout = 1 << 2;
+        /// This node gained or lost a selection range.
+        const DocumentSelection = 1 << 3;
+        /// The focused node changed.
+        const Focus = 1 << 4;
     }
 }
 malloc_size_of::malloc_size_of_is_0!(AccessibilityDamage);

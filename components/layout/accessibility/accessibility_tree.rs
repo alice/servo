@@ -10,16 +10,18 @@ use std::sync::atomic::AtomicU64;
 
 use accesskit::{ActionRequest, NodeId, Role, TextPosition, TextSelection};
 use layout_api::{
-    AccessibilityActionRequest, AccessibilityDamage, LayoutNode, node_id_from_scroll_id,
+    AccessibilityActionRequest, AccessibilityDamage, DangerousStyleNode, LayoutElement, LayoutNode,
+    node_id_from_scroll_id,
 };
 use paint_api::display_list::SpatialTreeNodeInfo;
 use rustc_hash::{FxHashMap, FxHashSet};
-use script::layout_dom::ServoLayoutNode;
+use script::layout_dom::{ServoDangerousStyleDocument, ServoLayoutNode};
 use servo_base::Epoch;
 use servo_base::print_tree::PrintTree;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
-use style::dom::OpaqueNode;
+use style::dom::{OpaqueNode, TDocument};
 use webrender_api::ExternalScrollId;
 use webrender_api::units::LayoutVector2D;
 
@@ -46,8 +48,6 @@ pub struct AccessibilityTree {
     nodes: FxHashMap<NodeId, ArcRefCell<AccessibilityNode>>,
     /// The node which has focus.
     focused_node_id: Option<NodeId>,
-    /// Necessary data to track and update the tree's text selection, if any.
-    selection_data: TextSelectionData,
     /// A map to allow retrieving the [`AccessibilityNode`] which corresponds to a particular DOM
     /// node, if any.
     ///
@@ -66,6 +66,8 @@ pub struct AccessibilityTree {
     /// Also used for any complete tree walk, such as in [`Self::assert_integrity()`] and
     /// [`Self::print()`].
     root_node: Option<ArcRefCell<AccessibilityNode>>,
+    /// The text selection range to be set on the root node.
+    document_text_selection: Option<TextSelection>,
     /// If any nodes were scrolled since the last update, they are tracked here so that the next
     /// update can update the tree accordingly.
     pending_scroll_updates: FxHashMap<ExternalScrollId, LayoutVector2D>,
@@ -100,6 +102,8 @@ pub(super) struct AccessibilityUpdate<'update> {
 
     /// Map of [`NodeId`] to the [`AccessibilityDamage`] which was passed in for that node.
     damage_map: FxHashMap<NodeId, AccessibilityDamage>,
+    /// The damage for the Document itself.
+    document_damage: AccessibilityDamage,
     /// Map of [`NodeId`] to the corresponding [`ServoLayoutNode`]. This is populated for nodes
     /// which have damage, including nodes which are newly added to the accessibility tree.
     dom_node_map: RefCell<FxHashMap<NodeId, ServoLayoutNode<'update>>>,
@@ -144,11 +148,11 @@ impl AccessibilityTree {
         Self {
             nodes: FxHashMap::default(),
             focused_node_id: None,
-            selection_data: TextSelectionData::default(),
             opaque_node_to_id: FxHashMap::default(),
             id_to_opaque_node: FxHashMap::default(),
             tree_id,
             root_node: None,
+            document_text_selection: None,
             pending_scroll_updates: FxHashMap::default(),
             embedder_epoch,
             pending_actions: vec![],
@@ -160,20 +164,23 @@ impl AccessibilityTree {
     /// return an [`accesskit::TreeUpdate`] representing what changed.
     pub(crate) fn update_tree<'update>(
         &mut self,
-        root_dom_node: &ServoLayoutNode<'update>,
+        document: &ServoDangerousStyleDocument<'update>,
         damage_from_dom: AccessibilityDamageMap<'update>,
         action_requests: Vec<ActionRequest>,
         context: AccessibilityContext<'update>,
     ) -> (Option<accesskit::TreeUpdate>, UpdateCounters) {
-        let mut update = AccessibilityUpdate::new(damage_from_dom, self);
+        let document_damage = damage_from_dom
+            .get(&document.as_node().layout_node().opaque())
+            .map(|&(_, damage)| damage);
+        let mut update = AccessibilityUpdate::new(damage_from_dom, document_damage, self);
 
-        self.ensure_root_node(root_dom_node, &context, &mut update);
+        self.ensure_root_node(document, &context, &mut update);
+
+        self.set_damage_from_selection(document, &mut update);
 
         self.apply_changes_from_dom_tree(&context, &mut update);
 
-        self.update_focused_node(context.focused_element, &mut update);
-
-        self.update_selection(&mut update);
+        self.apply_changes_from_document(context.focused_element, &mut update);
 
         self.handle_pending_scroll_updates(&mut update);
 
@@ -204,51 +211,25 @@ impl AccessibilityTree {
             .insert(external_scroll_id, offset);
     }
 
-    pub(super) fn set_selection_anchor(&mut self, anchor: TextPosition) {
-        let data = &mut self.selection_data;
-        if let Some(selection) = data.text_selection.as_mut() &&
-            selection.anchor != anchor
-        {
-            selection.anchor = anchor;
-        } else {
-            data.text_selection = Some(TextSelection {
-                anchor,
-                focus: anchor,
-            });
-        }
-        data.dirty = true;
-    }
-
-    pub(super) fn set_selection_focus(&mut self, focus: TextPosition) {
-        let data = &mut self.selection_data;
-        if let Some(selection) = data.text_selection.as_mut() &&
-            selection.focus != focus
-        {
-            selection.focus = focus;
-        } else {
-            data.text_selection = Some(TextSelection {
-                anchor: focus,
-                focus,
-            });
-        }
-        data.dirty = true;
-    }
-
     /// Get the node corresponding to the root DOM node, and set it as this tree's root. If the root
     /// node is newly created, which probably means this accessibility tree is newly created, append
     /// an `AccessibilityDamage::Rebuild` value for it to `damage_from_dom`.
     fn ensure_root_node<'update>(
         &mut self,
-        root_dom_node: &ServoLayoutNode<'update>,
+        document: &ServoDangerousStyleDocument<'update>,
         context: &AccessibilityContext<'update>,
         update: &mut AccessibilityUpdate<'update>,
     ) {
-        let (root_id, root_node) = self.get_or_create_node(root_dom_node, update);
+        let root_dom_node = document
+            .root_element()
+            .expect("update_accessibility_tree() shouldn't be called unless root element exists")
+            .as_node();
+        let (root_id, root_node) = self.get_or_create_node(&root_dom_node, update);
         if update.is_new(&root_id) {
             // We're going to rebuild the whole tree, so ignore any incoming damage.
             update.clear_damage();
             update.insert_damage(root_id, AccessibilityDamage::all());
-            update.insert_dom_node(root_id, *root_dom_node);
+            update.insert_dom_node(root_id, root_dom_node);
             self.populate_pending_scroll_updates_from_scroll_tree(context);
         }
 
@@ -409,6 +390,21 @@ impl AccessibilityTree {
         lowest_common_ancestor
     }
 
+    fn apply_changes_from_document(
+        &mut self,
+        focused_element: Option<OpaqueNode>,
+        update: &mut AccessibilityUpdate,
+    ) {
+        let document_damage = update.take_document_damage();
+        if document_damage.contains(AccessibilityDamage::Focus) {
+            self.update_focused_node(focused_element, update);
+        }
+
+        if document_damage.contains(AccessibilityDamage::DocumentSelection) {
+            self.update_document_text_selection(update);
+        }
+    }
+
     fn update_focused_node(
         &mut self,
         focused_element: Option<OpaqueNode>,
@@ -437,53 +433,87 @@ impl AccessibilityTree {
         self.focused_node_id = focused_node_id;
     }
 
+    fn update_document_text_selection(&mut self, update: &mut AccessibilityUpdate) {
+        let Some(root_node) = self.root_node.clone() else {
+            return;
+        };
+        let mut root_node = root_node.borrow_mut();
+
+        if let Some(selection) = self.document_text_selection {
+            root_node.set_text_selection(selection);
+        } else {
+            root_node.clear_text_selection();
+        }
+
+        if root_node.dirty_state().updated() {
+            update.add(&mut root_node);
+        }
+    }
+
     pub(super) fn focused_node_id(&self) -> Option<NodeId> {
         self.focused_node_id
     }
 
-    fn update_selection(&mut self, update: &mut AccessibilityUpdate) {
-        if !self.selection_data.dirty {
+    fn set_damage_from_selection<'update>(
+        &mut self,
+        document: &'update ServoDangerousStyleDocument<'update>,
+        update: &mut AccessibilityUpdate<'update>,
+    ) {
+        if !update
+            .document_damage
+            .contains(AccessibilityDamage::DocumentSelection)
+        {
             return;
         }
 
-        if let Some(&selection) = self.selection_data.text_selection.as_ref() &&
-            let Some(anchor) = self.node_for_id(selection.anchor.node) &&
-            let Some(focus) = self.node_for_id(selection.focus.node) &&
-            let Some(common_ancestor) = anchor.borrow().lowest_common_ancestor(focus)
-        {
-            // If there was an existing node which is not the new node, clear its selection.
-            if let Some(old_node) = self.selection_data.node.as_mut() &&
-                old_node.borrow().id() != common_ancestor.borrow().id()
-            {
-                let mut old_node = old_node.borrow_mut();
-                old_node.clear_text_selection();
-                if old_node.dirty_state().updated() {
-                    update.add(&mut old_node);
-                }
-            }
+        self.document_text_selection = None;
 
-            // Set the common ancestor as the (potentially new) host of the selection property, and
-            // update its text selection.
-            self.selection_data.node = Some(common_ancestor.clone());
-            let mut node = common_ancestor.borrow_mut();
-            node.set_text_selection(selection);
-            if node.dirty_state().updated() {
-                update.add(&mut node);
-            }
+        if let Some(selection) = document.selection() {
+            // TODO: keep track of which node is the anchor and which is the focus.
+            let anchor_container = selection.start.container;
+            let (anchor_node_id, _) = self.get_or_create_node(&anchor_container, update);
+            update.insert_damage(anchor_node_id, AccessibilityDamage::DocumentSelection);
+            update.insert_dom_node(anchor_node_id, anchor_container);
+
+            let focus_container = selection.end.container;
+            let (focus_node_id, _) = self.get_or_create_node(&focus_container, update);
+            update.insert_damage(focus_node_id, AccessibilityDamage::DocumentSelection);
+            update.insert_dom_node(focus_node_id, focus_container);
+        }
+    }
+
+    pub(super) fn add_to_document_selection(
+        &mut self,
+        node: NodeId,
+        text_value: &str,
+        range: RangeAny<Utf32CodeUnits>,
+    ) {
+        // TODO: handle reverse selections
+        if let Some(text_selection) = &mut self.document_text_selection {
+            let character_index = if let Some(end) = range.end() {
+                end.into()
+            } else {
+                text_value.len()
+            };
+            text_selection.focus = TextPosition {
+                node,
+                character_index,
+            };
         } else {
-            // If we couldn't find a node to set the selection property on, clear everything.
-            self.selection_data.text_selection = None;
-
-            if let Some(node) = std::mem::take(&mut self.selection_data.node).as_mut() {
-                let mut node = node.borrow_mut();
-                node.clear_text_selection();
-                if node.dirty_state().updated() {
-                    update.add(&mut node);
-                }
-            }
-        };
-
-        self.selection_data.dirty = false;
+            let character_index = if let Some(start) = range.start() {
+                start.into()
+            } else {
+                0usize
+            };
+            let anchor = TextPosition {
+                node,
+                character_index,
+            };
+            self.document_text_selection = Some(TextSelection {
+                anchor,
+                focus: anchor,
+            });
+        }
     }
 
     pub(super) fn get_or_create_node(
@@ -718,7 +748,11 @@ impl AccessibilityTree {
 }
 
 impl<'update> AccessibilityUpdate<'update> {
-    fn new(dom_damage: AccessibilityDamageMap<'update>, tree: &AccessibilityTree) -> Self {
+    fn new(
+        dom_damage: AccessibilityDamageMap<'update>,
+        document_damage: Option<AccessibilityDamage>,
+        tree: &AccessibilityTree,
+    ) -> Self {
         let damage_map = dom_damage
             .iter()
             .filter_map(|(&opaque, &(_dom_node, damage))| {
@@ -733,6 +767,7 @@ impl<'update> AccessibilityUpdate<'update> {
                 Some((id, dom_node))
             })
             .collect();
+        let document_damage = document_damage.unwrap_or(AccessibilityDamage::empty());
         Self {
             changed_nodes: FxHashSet::default(),
             accesskit_tree: None,
@@ -740,6 +775,7 @@ impl<'update> AccessibilityUpdate<'update> {
             focused_node_changed: false,
             counters: UpdateCounters::default(),
             damage_map,
+            document_damage,
             dom_node_map: RefCell::new(dom_node_map),
         }
     }
@@ -774,7 +810,7 @@ impl<'update> AccessibilityUpdate<'update> {
         self.tree_changes.get(node_id) == Some(&TreeChange::New)
     }
 
-    /// Consume this `AccessibilityUpdate`, producing an [`accesskit::TreeUpdate`] if there have
+    /// Consume this [`AccessibilityUpdate`], producing an [`accesskit::TreeUpdate`] if there have
     /// been any changes to `tree`.
     /// This will pass `self` into [`AccessibilityTree::remove_stale_nodes()`] to consume
     /// [`Self::tree_changes`].
@@ -854,6 +890,10 @@ impl<'update> AccessibilityUpdate<'update> {
             .unwrap_or(AccessibilityDamage::empty())
     }
 
+    fn take_document_damage(&mut self) -> AccessibilityDamage {
+        std::mem::take(&mut self.document_damage)
+    }
+
     pub(super) fn insert_dom_node(&self, node_id: NodeId, dom_node: ServoLayoutNode<'update>) {
         self.dom_node_map.borrow_mut().insert(node_id, dom_node);
     }
@@ -878,25 +918,11 @@ impl<'update> AccessibilityUpdate<'update> {
     }
 }
 
-#[derive(Debug, Default)]
-struct TextSelectionData {
-    /// The ancestor node which currently has a [`TextSelection`] value set on it.
-    node: Option<ArcRefCell<AccessibilityNode>>,
-    /// The [`TextSelection`] value which should be set.
-    text_selection: Option<TextSelection>,
-    /// If true, at the end of the [`accesskit::Node::text_selection()`] should be cleared from
-    /// [`Self::node`] (if any) and, if [`Self::text_selection`] is not `None`, a new value for
-    /// [`Self::node`] should be determined using the common ancestor of the
-    /// [`TextSelection::anchor`] and [`TextSelection::focus`] of [`Self::text_selection`], and
-    /// its [`accesskit::Node::text_selection()`] should be set.
-    dirty: bool,
-}
-
 #[cfg(test)]
 #[test]
 fn test_accessibility_update_add_some_nodes_twice() {
     let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, Epoch::default());
-    let mut root_update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
+    let mut root_update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), None, &tree);
 
     let root_node = tree.get_or_create_node_with_id(NodeId(2), &mut root_update);
     tree.root_node = Some(root_node.clone());
@@ -921,7 +947,7 @@ fn test_accessibility_update_add_some_nodes_twice() {
         root_node.set_children_for_testing(child_node_ids, child_nodes);
     }
 
-    let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
+    let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), None, &tree);
 
     {
         let node_3 = tree.assert_node_for_id(&NodeId(3));

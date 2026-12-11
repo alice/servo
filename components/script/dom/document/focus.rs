@@ -10,6 +10,7 @@ use embedder_traits::FocusSequenceNumber;
 use js::context::{JSContext, NoGC};
 use js::gc::RootedGuard;
 use keyboard_types::{KeyboardEvent as KeyboardTypesEvent, Modifiers};
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
@@ -263,8 +264,8 @@ impl DocumentFocusHandler {
             return;
         }
         self.window
-            .layout()
-            .set_force_accessibility_update_if_active();
+            .Document()
+            .add_pending_accessibility_damage(no_gc, AccessibilityDamage::Focus);
 
         // From <https://html.spec.whatwg.org/multipage/#selector-focus>
         // > For the purposes of the CSS :focus pseudo-class, an element has the focus when:

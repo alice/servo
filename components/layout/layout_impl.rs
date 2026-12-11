@@ -1042,7 +1042,7 @@ impl LayoutThread {
 
     fn handle_accessibility_tree_update(
         &self,
-        root_element: &ServoLayoutNode,
+        document: &ServoDangerousStyleDocument,
         accessibility_damage: Option<AccessibilityDamageMap>,
         reflow_accessibility: Option<ReflowRequestAccessibility>,
         pending_accessibility_actions: &mut Vec<AccessibilityActionRequest>,
@@ -1081,7 +1081,7 @@ impl LayoutThread {
         let action_requests = self.pending_accessibility_actions.take();
 
         let (tree_update, counters) = accessibility_tree.update_tree(
-            root_element,
+            document,
             damage,
             action_requests,
             accessibility_context,
@@ -1180,7 +1180,7 @@ impl LayoutThread {
         }
         let mut pending_accessibility_actions = vec![];
         if self.handle_accessibility_tree_update(
-            &root_element.as_node(),
+            &document,
             accessibility_damage,
             reflow_accessibility,
             &mut pending_accessibility_actions,
